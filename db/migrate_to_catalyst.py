@@ -57,6 +57,10 @@ TABLES_IN_ORDER = [
     models.CasteMaster,
     models.ReligionMaster,
     models.OccupationMaster,
+    # Unit: needed for STATION_OFFICER jurisdiction scoping (RBAC) --
+    # CaseMaster.PoliceStationID resolves against this table's ROWID map,
+    # so Unit must finish migrating before CaseMaster starts.
+    models.Unit,
     models.CaseMaster,
     models.ComplainantDetails,
     models.Victim,
@@ -87,9 +91,9 @@ def _row_to_dict(row, columns: list[str]) -> dict:
 # Columns to skip during migration entirely: not read by any
 # CaseRepository query (confirmed by grep against
 # postgres_repository.py/catalyst_repository.py), pointing at tables
-# outside our migrated set (Employee/Unit/Court), and NULL/unused in the
-# seeded data per README's own documented limitations -- not a new gap
-# introduced here.
+# outside our migrated set (Employee/Court/UnitType), and NULL/unused in
+# the seeded data per README's own documented limitations -- not a new
+# gap introduced here.
 SKIP_COLUMNS: dict[str, set[str]] = {
     # District.StateID is a confirmed ROWID-typed FK to State, which
     # nothing in this app ever joins against -- simpler to omit than
@@ -99,9 +103,12 @@ SKIP_COLUMNS: dict[str, set[str]] = {
     # which nothing in this app ever joins against -- CrimeSubHead.
     # CrimeHeadName is what every query actually reads.
     "CrimeSubHead": {"CrimeHeadID"},
-    # CrimeMajorHeadID: only CrimeMinorHeadID is ever joined (via
-    # CrimeSubHead) by any query -- CrimeHead itself is never read.
-    "CaseMaster": {"PolicePersonID", "PoliceStationID", "CourtID", "CrimeMajorHeadID"},
+    # PoliceStationID IS migrated (RBAC STATION_OFFICER jurisdiction
+    # scoping needs it -- see ROWID_REMAP below). PolicePersonID/CourtID
+    # point at tables outside our migrated set; CrimeMajorHeadID is
+    # redundant with CrimeMinorHeadID (the one every query actually
+    # joins through via CrimeSubHead).
+    "CaseMaster": {"PolicePersonID", "CourtID", "CrimeMajorHeadID"},
     # VictimPolice: unused by any query, and the seeded values ('0' as a
     # string) don't match the Catalyst column's Boolean type -- not worth
     # a console fix for a field nothing reads.
@@ -110,6 +117,15 @@ SKIP_COLUMNS: dict[str, set[str]] = {
         "PoliceStationID", "IOID", "CourtID",
         "ArrestSurrenderStateId", "ArrestSurrenderDistrictId",
     },
+    # TypeID/ParentUnit/NationalityID/StateID/DistrictID: none read by any
+    # CaseRepository query -- RBAC jurisdiction scoping only needs
+    # UnitID/UnitName. TypeID and StateID/DistrictID point at tables that
+    # would need their own ROWID resolution for zero functional benefit;
+    # ParentUnit self-references Unit, which -- unlike every other
+    # ROWID_REMAP entry -- would need its OWN table's ROWID map fully
+    # built before its own rows finish inserting, not workable with this
+    # script's parallel-within-a-table insert model.
+    "Unit": {"TypeID", "ParentUnit", "NationalityID", "StateID", "DistrictID"},
 }
 
 # {table: {column: (parent_table, parent_business_key_col)}} for columns
@@ -126,6 +142,7 @@ ROWID_REMAP: dict[str, dict[str, tuple[str, str]]] = {
         "GravityOffenceID": ("GravityOffence", "GravityOffenceID"),
         "CrimeMinorHeadID": ("CrimeSubHead", "CrimeSubHeadID"),
         "CaseStatusID": ("CaseStatusMaster", "CaseStatusID"),
+        "PoliceStationID": ("Unit", "UnitID"),
     },
     "ComplainantDetails": {
         "CaseMasterID": ("CaseMaster", "CaseMasterID"),
@@ -157,6 +174,7 @@ BUSINESS_KEY_COL: dict[str, str] = {
     "CaseMaster": "CaseMasterID", "CasteMaster": "caste_master_id",
     "ReligionMaster": "ReligionID", "OccupationMaster": "OccupationID",
     "ArrestSurrender": "ArrestSurrenderID", "Accused": "AccusedMasterID",
+    "Unit": "UnitID",
 }
 
 # {table_name: {business_key_value: rowid}}, filled in as each table
@@ -195,8 +213,15 @@ def _clear_table(repo: CatalystCaseRepository, table_name: str) -> None:
     it -- makes re-running this script after fixing a schema issue
     idempotent instead of requiring hand-tracking of which tables already
     succeeded in a prior partial run (this took several rounds of manual
-    cleanup scripts during development before being folded in here)."""
-    existing = repo._zcql(f"SELECT ROWID FROM {table_name}")
+    cleanup scripts during development before being folded in here).
+
+    Must page through ALL rows (_zcql_all), not a single _zcql() call --
+    a single call silently caps at 300 rows (see catalyst_repository.py's
+    _PAGE_SIZE), which on a table with >300 existing rows (e.g. CaseMaster
+    with 1,000) left the remaining rows undeleted and produced "Duplicate
+    value" errors on re-insert. Confirmed live: this is exactly what
+    happened on the first re-run after adding the Unit table."""
+    existing = repo._zcql_all(f"SELECT ROWID FROM {table_name}")
     if not existing:
         return
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:

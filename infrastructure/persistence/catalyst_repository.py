@@ -68,9 +68,11 @@ Practical consequence for every query below:
     `CaseMaster.CaseMasterID = {case_id}`) is unaffected -- that column is
     the table's own identity, never Foreign-Key-typed in this schema.
   - Confirmed ROWID-typed (live-tested): District.StateID, Section.ActCode,
-    CaseMaster.{PoliceStationID (unused, skipped in migration),
-    CaseCategoryID, GravityOffenceID}, Accused.CaseMasterID,
-    ArrestSurrender.CaseMasterID.
+    CaseMaster.{PoliceStationID, CaseCategoryID, GravityOffenceID},
+    Accused.CaseMasterID, ArrestSurrender.CaseMasterID. PoliceStationID
+    resolves against Unit's ROWID map (db/migrate_to_catalyst.py) --
+    needed for STATION_OFFICER jurisdiction scoping, see
+    _jurisdiction_where() below.
   - Confirmed PLAIN, not ROWID-typed (live-tested): CaseMaster.DistrictID,
     CaseMoExtraction.case_id, InvArrestSurrenderAccused.{ArrestSurrenderID,
     AccusedMasterID}. Pattern noticed: every plain column so far was one
@@ -97,7 +99,11 @@ Catalyst Data Store console (checked live via `catalyst ds:export --table
 GravityOffence, CaseStatusMaster, Victim, Accused, ArrestSurrender, State,
 Act, Section, CrimeHeadActSection, CasteMaster, ReligionMaster,
 OccupationMaster, ComplainantDetails, ActSectionAssociation,
-InvArrestSurrenderAccused, CaseMoExtraction.
+InvArrestSurrenderAccused, CaseMoExtraction, Unit. Unit was already
+present in the console schema (UnitID/UnitName plus unused TypeID/
+ParentUnit/NationalityID/StateID/DistrictID/Active columns, confirmed
+live) but had 0 rows before this merge's migration -- see
+db/migrate_to_catalyst.py.
 
 ChargesheetDetails is deliberately NOT queried here (unlike
 postgres_repository.py's get_case_timeline) -- it isn't part of the
@@ -127,6 +133,7 @@ from typing import Any
 import requests
 from dotenv import load_dotenv
 
+from api.middleware.auth import OfficerContext
 from domain.interfaces.case_repository import CaseRepository
 from infrastructure.catalyst_oauth import CatalystOAuthSession
 
@@ -190,6 +197,7 @@ class CatalystCaseRepository(CaseRepository):
         self._district_by_name: dict[str, int] | None = None
         self._all_accused_cache: list[dict[str, Any]] | None = None
         self._occupation_by_id: dict[int, str] | None = None
+        self._unit_by_name: dict[str, int] | None = None
 
     def _district_maps(self) -> tuple[dict[int, str], dict[str, int]]:
         """CaseMaster.DistrictID is a plain business-key column, not a
@@ -206,6 +214,40 @@ class CatalystCaseRepository(CaseRepository):
             }
             self._district_by_name = {v: k for k, v in self._district_by_id.items()}
         return self._district_by_id, self._district_by_name
+
+    def _unit_maps(self) -> dict[str, int]:
+        """UnitName -> UnitID, cached -- needed to resolve a STATION_OFFICER's
+        jurisdiction_id (a station name) to CaseMaster.PoliceStationID's
+        stored value for _jurisdiction_where() below."""
+        if self._unit_by_name is None:
+            rows = self._zcql_all("SELECT UnitID, UnitName FROM Unit")
+            self._unit_by_name = {r["Unit"]["UnitName"]: int(r["Unit"]["UnitID"]) for r in rows}
+        return self._unit_by_name
+
+    def _jurisdiction_where(self, officer: OfficerContext | None) -> str | None:
+        """ZCQL equivalent of postgres_repository.py's
+        _apply_jurisdiction_scope() -- returns a raw CaseMaster-scoped WHERE
+        condition (no leading AND/WHERE) restricting results to the
+        officer's jurisdiction, or None for unrestricted access (STATE_DGP,
+        or no officer -- e.g. an internal/migration caller).
+
+        An unresolvable jurisdiction name (station/district not found in
+        the lookup) returns a condition that matches nothing rather than
+        silently falling back to unrestricted access -- a wrong jurisdiction
+        name must never leak other jurisdictions' cases."""
+        if officer is None or officer.role == "STATE_DGP":
+            return None
+        if officer.role == "DISTRICT_SP":
+            _, district_by_name = self._district_maps()
+            district_id = district_by_name.get(officer.jurisdiction_id)
+            if district_id is None:
+                return "CaseMaster.CaseMasterID = -1"
+            return f"CaseMaster.DistrictID = {district_id}"
+        # STATION_OFFICER
+        unit_id = self._unit_maps().get(officer.jurisdiction_id)
+        if unit_id is None:
+            return "CaseMaster.CaseMasterID = -1"
+        return f"CaseMaster.PoliceStationID = {unit_id}"
 
     def _zcql(self, query: str) -> list[dict[str, Any]]:
         resp = requests.post(
@@ -280,14 +322,18 @@ class CatalystCaseRepository(CaseRepository):
 
     # ------------------------------------------------------------------
 
-    def get_total_case_count(self) -> int:
-        result = self._zcql("SELECT COUNT(CaseMasterID) FROM CaseMaster")
+    def get_total_case_count(self, officer: OfficerContext | None = None) -> int:
+        query = "SELECT COUNT(CaseMasterID) FROM CaseMaster"
+        jurisdiction = self._jurisdiction_where(officer)
+        if jurisdiction:
+            query += f" WHERE {jurisdiction}"
+        result = self._zcql(query)
         if not result:
             return 0
         row = result[0]["CaseMaster"]
         return int(next(iter(row.values()), 0))
 
-    def get_accused_list(self, limit: int = 50) -> list[dict[str, Any]]:
+    def get_accused_list(self, limit: int = 50, officer: OfficerContext | None = None) -> list[dict[str, Any]]:
         limit = int(limit)
         query = """
             SELECT Accused.AccusedName, Accused.AgeYear, Accused.GenderID,
@@ -297,8 +343,11 @@ class CatalystCaseRepository(CaseRepository):
             JOIN CaseMaster ON Accused.CaseMasterID = CaseMaster.ROWID
             JOIN CrimeSubHead ON CaseMaster.CrimeMinorHeadID = CrimeSubHead.ROWID
             JOIN CaseStatusMaster ON CaseMaster.CaseStatusID = CaseStatusMaster.ROWID
-            ORDER BY CaseMaster.CrimeRegisteredDate DESC
         """
+        jurisdiction = self._jurisdiction_where(officer)
+        if jurisdiction:
+            query += f" WHERE {jurisdiction}"
+        query += " ORDER BY CaseMaster.CrimeRegisteredDate DESC"
         # _zcql_all, not a single LIMIT clause -- ZCQL caps any one query
         # at 300 rows regardless of the LIMIT requested (see _zcql_all's
         # docstring), so a caller-requested limit above that would
@@ -316,7 +365,7 @@ class CatalystCaseRepository(CaseRepository):
             for r in rows
         ]
 
-    def get_case_by_id(self, case_id: int) -> dict[str, Any] | None:
+    def get_case_by_id(self, case_id: int, officer: OfficerContext | None = None) -> dict[str, Any] | None:
         case_id = int(case_id)
         # District is deliberately NOT joined here -- ZCQL caps queries at
         # 4 JOINs ("More than 4 joins are not allowed", confirmed live)
@@ -336,6 +385,9 @@ class CatalystCaseRepository(CaseRepository):
             JOIN CaseStatusMaster ON CaseMaster.CaseStatusID = CaseStatusMaster.ROWID
             WHERE CaseMaster.CaseMasterID = {case_id}
         """
+        jurisdiction = self._jurisdiction_where(officer)
+        if jurisdiction:
+            query += f" AND {jurisdiction}"
         result = self._zcql(query)
         if not result:
             return None
@@ -354,11 +406,15 @@ class CatalystCaseRepository(CaseRepository):
             "brief": cm.get("BriefFacts"),
         }
 
-    def get_district_counts(self) -> list[dict[str, Any]]:
+    def get_district_counts(self, officer: OfficerContext | None = None) -> list[dict[str, Any]]:
         # No JOIN to District -- see _district_maps' docstring (no
         # declared relationship, ZCQL rejects it outright). Group by the
         # plain DistrictID and map names in Python instead.
-        query = "SELECT CaseMaster.DistrictID, COUNT(CaseMaster.CaseMasterID) FROM CaseMaster GROUP BY CaseMaster.DistrictID"
+        query = "SELECT CaseMaster.DistrictID, COUNT(CaseMaster.CaseMasterID) FROM CaseMaster"
+        jurisdiction = self._jurisdiction_where(officer)
+        if jurisdiction:
+            query += f" WHERE {jurisdiction}"
+        query += " GROUP BY CaseMaster.DistrictID"
         result = self._zcql_all(query)
         district_by_id, _ = self._district_maps()
         counts = [
@@ -368,12 +424,15 @@ class CatalystCaseRepository(CaseRepository):
         counts.sort(key=lambda c: c["count"], reverse=True)
         return counts
 
-    def get_crime_type_counts(self, district: str | None = None) -> list[dict[str, Any]]:
+    def get_crime_type_counts(
+        self, district: str | None = None, officer: OfficerContext | None = None
+    ) -> list[dict[str, Any]]:
         query = """
             SELECT CrimeSubHead.CrimeHeadName, COUNT(CaseMaster.CaseMasterID)
             FROM CaseMaster
             JOIN CrimeSubHead ON CaseMaster.CrimeMinorHeadID = CrimeSubHead.ROWID
         """
+        wheres = []
         if district:
             # District filter resolved to its plain DistrictID and
             # applied directly to CaseMaster -- no JOIN to District (see
@@ -382,7 +441,12 @@ class CatalystCaseRepository(CaseRepository):
             district_id = district_by_name.get(district)
             if district_id is None:
                 return []
-            query += f" WHERE CaseMaster.DistrictID = {district_id}"
+            wheres.append(f"CaseMaster.DistrictID = {district_id}")
+        jurisdiction = self._jurisdiction_where(officer)
+        if jurisdiction:
+            wheres.append(jurisdiction)
+        if wheres:
+            query += " WHERE " + " AND ".join(wheres)
         query += " GROUP BY CrimeSubHead.CrimeHeadName ORDER BY COUNT(CaseMaster.CaseMasterID) DESC"
 
         result = self._zcql(query)
@@ -392,7 +456,8 @@ class CatalystCaseRepository(CaseRepository):
         ]
 
     def get_monthly_trend(
-        self, district: str | None = None, crime_type: str | None = None
+        self, district: str | None = None, crime_type: str | None = None,
+        officer: OfficerContext | None = None
     ) -> list[dict[str, Any]]:
         # Collapsed to YYYY-MM in Python rather than relying on a ZCQL
         # date-truncation function, whose exact name/behavior isn't
@@ -414,6 +479,9 @@ class CatalystCaseRepository(CaseRepository):
         if crime_type:
             joins.append("JOIN CrimeSubHead ON CaseMaster.CrimeMinorHeadID = CrimeSubHead.ROWID")
             wheres.append(f"CrimeSubHead.CrimeHeadName = '{_esc(crime_type)}'")
+        jurisdiction = self._jurisdiction_where(officer)
+        if jurisdiction:
+            wheres.append(jurisdiction)
         query += " " + " ".join(joins)
         if wheres:
             query += " WHERE " + " AND ".join(wheres)
@@ -433,31 +501,84 @@ class CatalystCaseRepository(CaseRepository):
     def get_cases_for_map(
         self, limit: int = 5000, crime_type: str | None = None
     ) -> list[dict[str, Any]]:
+        records = self.get_hotspot_records(limit=limit, crime_type=crime_type)
+        return [
+            {
+                "case_id": record["case_id"],
+                "lat": record["lat"],
+                "lng": record["lng"],
+                "crime_type": record["crime_type"],
+                "date": str(record["crime_registered_date"]),
+            }
+            for record in records
+        ]
+
+    def get_hotspot_records(
+        self,
+        *,
+        limit: int = 5000,
+        crime_type: str | None = None,
+        incident_start: datetime | None = None,
+        incident_end: datetime | None = None,
+        registered_start: date | None = None,
+        registered_end: date | None = None,
+        officer: OfficerContext | None = None,
+    ) -> list[dict[str, Any]]:
+        """New in the upstream merge (api/services/hotspot_intelligence.py) --
+        reimplemented here against this file's own proven ZCQL patterns
+        (hand-rolled REST via _zcql_all, ROWID-aware CrimeSubHead join,
+        Python-side jurisdiction scoping) rather than the original PR's
+        zcatalyst_sdk-based draft, which hits the same request-scope dead
+        end already solved elsewhere in this file (see module docstring)."""
         limit = int(limit)
-        query = """
+        wheres = [
+            "CaseMaster.latitude IS NOT NULL",
+            "CaseMaster.longitude IS NOT NULL",
+        ]
+        if crime_type:
+            wheres.append(f"CrimeSubHead.CrimeHeadName = '{_esc(crime_type)}'")
+        if incident_start:
+            wheres.append(f"CaseMaster.IncidentFromDate >= {_sql_value(incident_start)}")
+        if incident_end:
+            wheres.append(f"CaseMaster.IncidentFromDate < {_sql_value(incident_end)}")
+        if registered_start:
+            wheres.append(f"CaseMaster.CrimeRegisteredDate >= {_sql_value(registered_start)}")
+        if registered_end:
+            wheres.append(f"CaseMaster.CrimeRegisteredDate < {_sql_value(registered_end)}")
+        jurisdiction = self._jurisdiction_where(officer)
+        if jurisdiction:
+            wheres.append(jurisdiction)
+
+        order_column = (
+            "CaseMaster.IncidentFromDate"
+            if incident_start or incident_end
+            else "CaseMaster.CrimeRegisteredDate"
+        )
+        query = f"""
             SELECT CaseMaster.CaseMasterID, CaseMaster.latitude, CaseMaster.longitude,
-                   CrimeSubHead.CrimeHeadName, CaseMaster.CrimeRegisteredDate
+                   CaseMaster.CrimeMajorHeadID, CaseMaster.IncidentFromDate,
+                   CaseMaster.CrimeRegisteredDate, CrimeSubHead.CrimeHeadName
             FROM CaseMaster
             JOIN CrimeSubHead ON CaseMaster.CrimeMinorHeadID = CrimeSubHead.ROWID
-            WHERE CaseMaster.latitude IS NOT NULL
+            WHERE {' AND '.join(wheres)}
+            ORDER BY {order_column} DESC
         """
-        if crime_type:
-            query += f" AND CrimeSubHead.CrimeHeadName = '{_esc(crime_type)}'"
-
         # _zcql_all: the default limit (5,000) far exceeds ZCQL's 300-row
         # page cap, and this is exactly the query the hotspot map relies
         # on to plot every case -- a single-page _zcql() call here would
         # have silently shown only 300 of ~1,000 seeded cases.
-        result = self._zcql_all(query, max_rows=limit)
+        rows = self._zcql_all(query, max_rows=limit)
         return [
             {
-                "case_id": r["CaseMaster"]["CaseMasterID"],
-                "lat": float(r["CaseMaster"]["latitude"]),
-                "lng": float(r["CaseMaster"]["longitude"]),
-                "crime_type": r["CrimeSubHead"]["CrimeHeadName"],
-                "date": str(r["CaseMaster"]["CrimeRegisteredDate"]),
+                "case_id": row["CaseMaster"]["CaseMasterID"],
+                "lat": float(row["CaseMaster"]["latitude"]),
+                "lng": float(row["CaseMaster"]["longitude"]),
+                "crime_type": row["CrimeSubHead"]["CrimeHeadName"],
+                "crime_major_head_id": row["CaseMaster"].get("CrimeMajorHeadID"),
+                "incident_from_date": row["CaseMaster"].get("IncidentFromDate"),
+                "crime_registered_date": row["CaseMaster"].get("CrimeRegisteredDate"),
             }
-            for r in result
+            for row in rows
         ]
 
     def _all_accused(self) -> list[dict[str, Any]]:
