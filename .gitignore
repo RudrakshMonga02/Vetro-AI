@@ -55,6 +55,10 @@ vetro-ai-frontend/.catalyst/
 # Node / frontend
 node_modules/
 vetro-ai-frontend/node_modules/
+# Stray root-level lockfile with no matching package.json -- an artifact
+# some CLI tool (likely a Catalyst subcommand) generated at the repo root
+# rather than inside vetro-ai-frontend/, which has the real one.
+/package-lock.json
 vetro-ai-frontend/dist/
 vetro-ai-frontend/dist-ssr/
 vetro-ai-frontend/.vite/
