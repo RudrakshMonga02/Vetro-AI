@@ -216,12 +216,20 @@ class CatalystCaseRepository(CaseRepository):
         return self._district_by_id, self._district_by_name
 
     def _unit_maps(self) -> dict[str, int]:
-        """UnitName -> UnitID, cached -- needed to resolve a STATION_OFFICER's
-        jurisdiction_id (a station name) to CaseMaster.PoliceStationID's
-        stored value for _jurisdiction_where() below."""
+        """UnitName -> Unit's Catalyst ROWID, cached -- needed to resolve a
+        STATION_OFFICER's jurisdiction_id (a station name) to
+        CaseMaster.PoliceStationID's stored value for _jurisdiction_where()
+        below. Maps to ROWID, not UnitID -- PoliceStationID is confirmed
+        Foreign-Key-typed (see module docstring), so it stores the parent
+        Unit row's ROWID, not its business-key UnitID. Live-tested: mapping
+        to UnitID here silently returned zero rows for every station,
+        including valid ones, rather than raising -- an unresolvable
+        jurisdiction and a wrong-typed comparison both look identical
+        (empty results) from the caller's side, which is exactly why this
+        got caught by testing a KNOWN-valid station, not just a bogus one."""
         if self._unit_by_name is None:
-            rows = self._zcql_all("SELECT UnitID, UnitName FROM Unit")
-            self._unit_by_name = {r["Unit"]["UnitName"]: int(r["Unit"]["UnitID"]) for r in rows}
+            rows = self._zcql_all("SELECT ROWID, UnitName FROM Unit")
+            self._unit_by_name = {r["Unit"]["UnitName"]: int(r["Unit"]["ROWID"]) for r in rows}
         return self._unit_by_name
 
     def _jurisdiction_where(self, officer: OfficerContext | None) -> str | None:
