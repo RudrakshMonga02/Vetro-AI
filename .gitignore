@@ -50,6 +50,7 @@ venv.bak/
 .env.*.local
 *.pem
 .catalystrc
+vetro-ai-frontend/.catalyst/
 
 # Node / frontend
 node_modules/

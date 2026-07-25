@@ -86,10 +86,13 @@ import requests
 
 from domain.interfaces.llm_provider import LLMProvider
 
-_ENDPOINT_URL_ENV = "QUICKML_ENDPOINT_URL"
-_MODEL_ENV = "QUICKML_MODEL"
-_AUTH_ENV = "CATALYST_AUTH"
-_ORG_ID_ENV = "X_ZOHO_CATALYST_ORG_ID"
+# Env var names deliberately avoid the substrings CATALYST/ZOHO/QUICKML --
+# confirmed live that AppSail's console environment-variable UI rejects
+# any key containing those as a reserved word, regardless of case.
+_ENDPOINT_URL_ENV = "VETRO_LLM_ENDPOINT_URL"
+_MODEL_ENV = "VETRO_LLM_MODEL"
+_AUTH_ENV = "VETRO_OAUTH_CREDENTIALS"
+_ORG_ID_ENV = "VETRO_ORG_ID"
 
 # This project's data center -- confirmed from every endpoint/accounts
 # URL used so far (api.catalyst.zoho.in, accounts.zoho.in). Not derived

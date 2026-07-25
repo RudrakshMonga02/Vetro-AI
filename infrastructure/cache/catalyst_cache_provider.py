@@ -32,7 +32,10 @@ import requests
 from domain.interfaces.cache_provider import CacheProvider
 from infrastructure.catalyst_oauth import CatalystOAuthSession
 
-_PROJECT_ID_ENV = "CATALYST_PROJECT_ID"
+# Deliberately not "CATALYST_PROJECT_ID" -- AppSail's console env-var UI
+# rejects any key containing CATALYST/ZOHO/QUICKML as a reserved word,
+# confirmed live.
+_PROJECT_ID_ENV = "VETRO_PROJECT_ID"
 _logger = logging.getLogger(__name__)
 
 

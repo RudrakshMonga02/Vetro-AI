@@ -151,8 +151,10 @@ Set via `LLM_BACKEND` in `.env`:
   via OAuth + REST (see `infrastructure/catalyst_oauth.py` and
   `infrastructure/llm/catalyst_quickml_provider.py`), bypassing the `zcatalyst_sdk`'s HTTP
   layer entirely since it requires a deployed-Function request context this app doesn't run
-  in. Needs `CATALYST_AUTH`, `QUICKML_ENDPOINT_URL`, `QUICKML_MODEL`,
-  `X_ZOHO_CATALYST_ORG_ID` all set — see `.env.example` for exactly what each one is and
+  in. Needs `VETRO_OAUTH_CREDENTIALS`, `VETRO_LLM_ENDPOINT_URL`, `VETRO_LLM_MODEL`,
+  `VETRO_ORG_ID` all set (named to avoid CATALYST/ZOHO/QUICKML — AppSail's console
+  env-var UI rejects keys containing those as reserved words) — see `.env.example`
+  for exactly what each one is and
   where to find it. Streaming is fake (word-chunked) — the real endpoint was tested directly
   and confirmed not to support `stream: true` (see `docs/PRD.md` decision log).
 - `gemini` — direct Gemini calls via `google-genai`, needs only `GEMINI_API_KEY`. The

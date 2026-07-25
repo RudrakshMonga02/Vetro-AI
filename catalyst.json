@@ -1,19 +1,14 @@
 {
   "appsail": [
     {
-      "source": ".",
-      "name": "vetro-ai-backend",
-      "ignore": [
-        "vetro-ai-frontend",
-        ".venv",
-        "venv",
-        "node_modules",
-        "chroma_store",
-        "__pycache__",
-        ".git",
-        ".pytest_cache",
-        "docs"
-      ]
+      "source": "docker://vetro-ai-backend:latest",
+      "name": "vetro-ai-backend"
+    }
+  ],
+  "slate": [
+    {
+      "name": "vetro-ai-frontend",
+      "source": "C:\\Users\\Administrator\\Desktop\\Vetro-AI\\vetro-ai-frontend"
     }
   ]
 }
