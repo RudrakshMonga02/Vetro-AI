@@ -3,6 +3,10 @@
     {
       "source": "docker://vetro-ai-backend:latest",
       "name": "vetro-ai-backend"
+    },
+    {
+      "source": "docker://vetro-ai-backend:latest",
+      "name": "AppSail"
     }
   ],
   "slate": [
